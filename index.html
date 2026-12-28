@@ -889,7 +889,7 @@
     // ==================== RENDER FUNCTIONS ====================
     const renderAll = () => {
       if (state.mode === 'admin') {
-        renderDashboard();
+        renderDashboard(); renderInterest();
         renderLoansTable();
         renderCalendarAndAlerts();
         renderSavingsGrid();
@@ -1292,7 +1292,7 @@
         return `
           <div class="glass-card rounded-2xl p-5">
             <div class="flex items-start justify-between gap-2">
-              <div><h4 class="text-base font-bold text-slate-900">${l.concept || 'Préstamo'}</h4><p class="text-xs text-slate-500">Frecuencia: <span class="font-semibold">${l.frequency}</span></p></div>
+              <div><h4 class="text-base font-bold text-slate-900">${l.concept || 'Préstamo'}${l.cardId ? ' · Compra con tarjeta' : ''}</h4><p class="text-xs text-slate-500">Frecuencia: <span class="font-semibold">${l.frequency}</span></p></div>
               ${isPaid ? '<span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">Pagado</span>' : '<span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">Al día / Activo</span>'}
             </div>
             <div class="grid grid-cols-2 gap-3 my-4 text-xs">
@@ -1493,9 +1493,10 @@
         await addRecord('loans', {
           clientId, clientName: client ? client.name : 'Cliente', concept: document.getElementById('ln-concept').value.trim(),
           principal: Number(document.getElementById('ln-principal').value), totalToPay, paid: 0, paidInstallments: 0,
-          totalInstallments, frequency, startDate, firstPaymentRule, fixedWeekday, firstPaymentDate, schedule, status: 'ACTIVO', bankNet: document.getElementById('ln-deduct-bank').checked ? -Number(document.getElementById('ln-principal').value) : 0
+          totalInstallments, frequency, startDate, firstPaymentRule, fixedWeekday, firstPaymentDate, schedule, status: 'ACTIVO', cardId: document.getElementById('ln-card')?.value || '', bankNet: document.getElementById('ln-deduct-bank').checked ? -Number(document.getElementById('ln-principal').value) : 0
         });
         if (document.getElementById('ln-deduct-bank').checked) await moveBank(-Number(document.getElementById('ln-principal').value));
+        if (document.getElementById('ln-card')?.value && document.getElementById('ln-charge').checked) await chargeCard(document.getElementById('ln-card').value, Number(document.getElementById('ln-principal').value));
         showToast('Préstamo creado con calendario de cuotas', 'success');
         setTimeout(offerWelcome, 0, client, { concept: document.getElementById('ln-concept').value, principal: document.getElementById('ln-principal').value, totalToPay, schedule });
         closeModal();
@@ -1978,6 +1979,59 @@
       document.getElementById('btn-logout-admin').before(b);
     });
     document.getElementById('form-login').addEventListener('submit', loadCfg);
+
+    
+// == EXTRA: compras con tarjeta e intereses ==
+    const renderInterest = () => {
+      let box = document.getElementById('interest-box');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'interest-box';
+        box.className = 'glass-card rounded-2xl p-5';
+        document.getElementById('tab-dashboard').appendChild(box);
+      }
+      let got = 0, due = 0;
+      const rows = state.loans.map(l => {
+        const total = Number(l.totalToPay || 0);
+        const interest = Math.max(0, total - Number(l.principal || 0));
+        const earned = total > 0 ? Math.round(interest * Math.min(1, Number(l.paid || 0) / total)) : 0;
+        got += earned; due += interest - earned;
+        return `<tr class="border-t"><td class="py-1.5">${l.clientName}<br><span class="text-slate-400">${l.concept || ''}</span></td><td class="text-right">${formatCOP(interest)}</td><td class="text-right text-emerald-600">${formatCOP(earned)}</td><td class="text-right text-amber-600">${formatCOP(interest - earned)}</td></tr>`;
+      }).join('');
+      const open = box.querySelector('details')?.open ? 'open' : '';
+      box.innerHTML = `
+        <h3 class="text-sm font-bold mb-3">Intereses de préstamos</h3>
+        <div class="grid grid-cols-3 gap-2 text-center text-xs">
+          <div>Total<p class="text-base font-extrabold">${formatCOP(got + due)}</p></div>
+          <div>Cobrados<p class="text-base font-extrabold text-emerald-600">${formatCOP(got)}</p></div>
+          <div>Por cobrar<p class="text-base font-extrabold text-amber-600">${formatCOP(due)}</p></div>
+        </div>
+        <details class="mt-3 text-xs" ${open}><summary class="cursor-pointer font-bold">Ver por préstamo</summary>
+          <div class="overflow-x-auto"><table class="w-full mt-2"><tr><th class="text-left">Cliente</th><th class="text-right">Interés</th><th class="text-right">Cobrado</th><th class="text-right">Falta</th></tr>${rows}</table></div>
+        </details>`;
+    };
+    const chargeCard = async (id, amount) => {
+      const o = state.obligations.find(x => x.id === id);
+      if (!o) return;
+      await updateRecord('obligations', id, { used: Number(o.used) + amount, available: Math.max(0, Number(o.available) - amount) });
+    };
+    document.getElementById('btn-open-new-loan').addEventListener('click', () => {
+      const bank = document.getElementById('ln-deduct-bank');
+      if (!bank || document.getElementById('ln-card') || !document.getElementById('form-new-loan')) return;
+      bank.closest('label').insertAdjacentHTML('beforebegin', `
+        <label class="block text-xs font-bold">Origen del dinero<select id="ln-card" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm">
+          <option value="">Préstamo en dinero</option>
+          ${state.obligations.map(o => `<option value="${o.id}">Compra con ${o.name}</option>`).join('')}
+        </select></label>
+        <label class="hidden items-center gap-2 text-xs" id="ln-charge-wrap"><input type="checkbox" id="ln-charge" checked /> Sumar la compra a la deuda de la tarjeta</label>`);
+      document.getElementById('ln-card').addEventListener('change', (e) => {
+        const card = Boolean(e.target.value);
+        bank.checked = !card;
+        const wrap = document.getElementById('ln-charge-wrap');
+        wrap.classList.toggle('hidden', !card);
+        wrap.classList.toggle('flex', card);
+      });
+    });
 
     
 window.addEventListener('load', initFirebase);
