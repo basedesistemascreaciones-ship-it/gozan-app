@@ -755,7 +755,7 @@
       return dates.map((dueDate, idx) => ({ number: idx + 1, dueDate, amount: quotaAmt, paid: idx < paidInst }));
     };
 
-    const buildWhatsAppLink = (clientName, phone, concept, quotaNumber, totalInstallments, amount, dueDateISO) => {
+    const oldWhatsAppLink = (clientName, phone, concept, quotaNumber, totalInstallments, amount, dueDateISO) => {
       const cleanPhone = (phone || '').replace(/\D/g, '');
       const fullPhone = cleanPhone.length === 10 ? `57${cleanPhone}` : cleanPhone;
       const msg = `Hola ${clientName}, te saluda Gozán Inversiones y Financiamientos. Te recordamos tu cuota #${quotaNumber}/${totalInstallments} (${concept}) por valor de ${formatCOP(amount)} con fecha de pago ${formatShortDate(dueDateISO)}. ¡Quedamos atentos, muchas gracias!`;
@@ -1361,6 +1361,7 @@
         const client = state.clients.find(c => String(c.pin) === pin);
         if (client) {
           state.mode = 'client'; state.activeClient = client; switchView('client'); renderClientPortal();
+          logAccess(client);
           showToast(`Hola, ${client.name}`, 'success');
         } else showToast('No encontramos ningún cliente con ese PIN', 'error');
       }
@@ -1496,6 +1497,7 @@
         });
         if (document.getElementById('ln-deduct-bank').checked) await moveBank(-Number(document.getElementById('ln-principal').value));
         showToast('Préstamo creado con calendario de cuotas', 'success');
+        setTimeout(offerWelcome, 0, client, { concept: document.getElementById('ln-concept').value, principal: document.getElementById('ln-principal').value, totalToPay, schedule });
         closeModal();
       });
     });
@@ -1869,6 +1871,113 @@
         closeModal();
       });
     });
+
+    
+// == EXTRA: mensajes y accesos ==
+    const cfg = {
+      promo: '¡Hola {nombre}! 👋 Ya puedes consultar el estado de tus créditos, cuotas, pagos y ahorros en el portal de Gozán Inversiones.\n\n🔗 Ingresa: {link}\n🔐 Tu código personal: {pin}\n\nNo compartas tu código con nadie.',
+      medios: 'Nequi: 000\nDaviplata: 000\nCuenta Davivienda: 000',
+      nuevo: 'Hola {nombre}, tu préstamo "{concepto}" por {prestado} quedó registrado. Total a pagar: {total} en {cuotas} cuotas.\n\nFechas:\n{fechas}\n\nIngresa a {link} con tu código {pin}.\n\nMedios de pago:\n{medios}',
+      d3: 'Hola {nombre}, en 3 días ({fecha}) vence tu cuota {cuota}/{cuotas} de {valor}.',
+      d1: 'Hola {nombre}, mañana {fecha} vence tu cuota {cuota}/{cuotas} de {valor}.',
+      hoy: 'Hola {nombre}, hoy debes pagar tu cuota {cuota}/{cuotas} de {valor}.\n\nMedios de pago:\n{medios}',
+      vencida: 'Hola {nombre}, tu cuota {cuota}/{cuotas} de {valor} venció el {fecha}.\n\nMedios de pago:\n{medios}'
+    };
+    const labels = { promo: 'Invitación al portal', medios: 'Medios de pago', nuevo: 'Crédito nuevo', d3: 'Recordatorio 3 días antes', d1: 'Recordatorio 1 día antes', hoy: 'Día del pago', vencida: 'Cuota vencida' };
+    const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+    const fill = (key, data) => {
+      const all = { medios: cfg.medios, link: location.origin + location.pathname, ...data };
+      return cfg[key].replace(/\{(\w+)\}/g, (m, k) => all[k] ?? m);
+    };
+    const waLink = (phone, text) => {
+      const p = String(phone || '').replace(/\D/g, '');
+      return `https://wa.me/${p.length === 10 ? '57' + p : p}?text=${encodeURIComponent(text)}`;
+    };
+    const daysTo = (iso) => Math.round((parseISODate(iso) - parseISODate(getTodayISO())) / 864e5);
+    const buildWhatsAppLink = (nombre, phone, concepto, cuota, cuotas, amount, due) => {
+      const d = daysTo(due);
+      const key = d < 0 ? 'vencida' : d === 0 ? 'hoy' : d === 1 ? 'd1' : 'd3';
+      let text = fill(key, { nombre, concepto, cuota, cuotas, valor: formatCOP(amount), fecha: formatShortDate(due) });
+      if (d > 1 && d !== 3) text = text.replace('en 3 días', `en ${d} días`);
+      return waLink(phone, text);
+    };
+    const waButton = (href, label) => `<a href="${href}" target="_blank" rel="noopener" class="block p-2 rounded-lg bg-green-600 text-white text-xs font-bold text-center">${label}</a>`;
+    const offerWelcome = (c, loan) => {
+      if (!c) return;
+      const text = fill('nuevo', {
+        nombre: c.name, pin: c.pin, concepto: loan.concept, prestado: formatCOP(loan.principal), total: formatCOP(loan.totalToPay),
+        cuotas: loan.schedule.length, valor: formatCOP(loan.schedule[0].amount),
+        fechas: loan.schedule.map(s => `${s.number}. ${formatShortDate(s.dueDate)}: ${formatCOP(s.amount)}`).join('\n')
+      });
+      openModal('Avisar al cliente', waButton(waLink(c.phone, text), 'Enviar por WhatsApp'));
+    };
+    const loadCfg = async () => {
+      try {
+        if (useLocal) Object.assign(cfg, JSON.parse(localStorage.getItem('gozan_msgs') || '{}'));
+        else Object.assign(cfg, (await getDoc(publicDoc('settings', 'messages'))).data() || {});
+        renderAll();
+      } catch (e) { console.error(e); }
+    };
+    const logAccess = async (c) => {
+      try {
+        const row = { name: c.name, date: new Date().toISOString() };
+        if (!useLocal) await addDoc(publicCol('accesses'), row);
+      } catch (e) { console.error(e); }
+    };
+    const openMessages = () => {
+      const today = [];
+      state.loans.forEach(l => {
+        const c = state.clients.find(x => x.id === l.clientId || x.name === l.clientName);
+        getLoanSchedule(l).forEach(s => {
+          const d = daysTo(s.dueDate);
+          if (s.paid || Number(l.paid) >= Number(l.totalToPay) || !(d <= 1 || d === 3)) return;
+          const href = buildWhatsAppLink(l.clientName, c?.phone, l.concept, s.number, l.totalInstallments, s.amount - (s.abonado || 0), s.dueDate);
+          const when = d < 0 ? 'Vencida' : d === 0 ? 'Hoy' : d === 1 ? 'Mañana' : 'En 3 días';
+          today.push(waButton(href, `${esc(l.clientName)} · cuota ${s.number} · ${when}`));
+        });
+      });
+      openModal('Mensajes', `
+        <p class="text-xs font-bold mb-2">Por enviar hoy</p>
+        <div class="space-y-2 mb-4">${today.join('') || '<p class="text-xs">Nada pendiente.</p>'}</div>
+        <details class="mb-4 border-t pt-3">
+          <summary class="text-xs font-bold cursor-pointer">Invitar clientes al portal</summary>
+          <div class="space-y-2 mt-2">${state.clients.map(c => waButton(waLink(c.phone, fill('promo', { nombre: c.name, pin: c.pin })), `${esc(c.name)}${c.phone ? '' : ' (sin teléfono)'}`)).join('') || '<p class="text-xs">No hay clientes.</p>'}</div>
+        </details>
+        
+<form id="form-msgs" class="space-y-3 border-t pt-3">
+          ${Object.keys(labels).map(k => `<label class="block text-xs font-bold">${labels[k]}<textarea id="m-${k}" rows="3" class="w-full p-2 border rounded-lg font-normal">${esc(cfg[k])}</textarea></label>`).join('')}
+          <p class="text-[11px] text-slate-500">Comodines: {nombre} {concepto} {prestado} {total} {cuota} {cuotas} {valor} {fecha} {fechas} {medios} {link} {pin}</p>
+          <button class="w-full py-2.5 rounded-xl bg-brand-forest text-white font-bold text-sm">Guardar mensajes</button>
+        </form>`);
+      document.getElementById('form-msgs').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        Object.keys(labels).forEach(k => cfg[k] = document.getElementById('m-' + k).value);
+        try {
+          if (useLocal) localStorage.setItem('gozan_msgs', JSON.stringify(cfg));
+          else await setDoc(publicDoc('settings', 'messages'), { ...cfg });
+          showToast('Mensajes guardados');
+          renderAll();
+          closeModal();
+        } catch (e) { showToast('No se pudo guardar: revisa las reglas de Firestore', 'error'); }
+      });
+    };
+    const openAccesses = () => {
+      openModal('Historial de accesos', '<div id="acc-list" class="text-xs">Cargando...</div>');
+      if (useLocal) { document.getElementById('acc-list').textContent = 'Solo disponible con la nube.'; return; }
+      const stop = onSnapshot(publicCol('accesses'), (snap) => {
+        stop();
+        const rows = snap.docs.map(d => d.data()).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 100);
+        document.getElementById('acc-list').innerHTML = rows.map(r => `<p class="py-1.5 border-b flex justify-between gap-2"><b>${esc(r.name)}</b><span>${new Date(r.date).toLocaleString('es-CO')}</span></p>`).join('') || 'Aún no hay ingresos.';
+      }, () => { document.getElementById('acc-list').textContent = 'No se pudo leer: revisa las reglas de Firestore.'; });
+    };
+    [['Mensajes', 'fa-comment-dots', openMessages], ['Accesos', 'fa-clock-rotate-left', openAccesses]].forEach(([label, icon, fn]) => {
+      const b = document.createElement('button');
+      b.className = 'px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-200';
+      b.innerHTML = `<i class="fa-solid ${icon}"></i> ${label}`;
+      b.addEventListener('click', fn);
+      document.getElementById('btn-logout-admin').before(b);
+    });
+    document.getElementById('form-login').addEventListener('submit', loadCfg);
 
     
 window.addEventListener('load', initFirebase);
