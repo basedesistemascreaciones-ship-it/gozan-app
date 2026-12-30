@@ -1195,6 +1195,7 @@
               </div>
             </div>
             <div class="grid grid-cols-2 gap-2 mt-5 pt-4 border-t border-slate-100">
+              <button data-saving-delete="${s.id}" class="col-span-2 py-2 rounded-xl bg-slate-100 text-rose-600 text-xs font-bold">Eliminar ahorro</button>
               <button data-saving-deposit="${s.id}" class="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition flex items-center justify-center gap-1.5"><i class="fa-solid fa-plus-circle"></i> Registrar Abono</button>
               <button data-saving-withdraw="${s.id}" class="py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold transition flex items-center justify-center gap-1.5"><i class="fa-solid fa-minus-circle"></i> Devolver / Aplicar</button>
             </div>
@@ -1227,6 +1228,7 @@
               </div>
             </div>
             <div class="grid grid-cols-2 gap-2 mt-5 pt-4 border-t border-slate-100">
+              <button data-int-hist="${o.id}" class="col-span-2 py-2 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold">Historial de intereses</button>
               <button data-ob-pay="${o.id}" class="py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">Abonar</button>
               <button data-ob-charge="${o.id}" class="py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold transition">Nuevo Cargo</button>
             </div>
@@ -1497,6 +1499,7 @@
         });
         if (document.getElementById('ln-deduct-bank').checked) await moveBank(-Number(document.getElementById('ln-principal').value));
         if (document.getElementById('ln-card')?.value && document.getElementById('ln-charge').checked) await chargeCard(document.getElementById('ln-card').value, Number(document.getElementById('ln-principal').value));
+        await addCardInterest(document.getElementById('ln-card')?.value, totalToPay - Number(document.getElementById('ln-principal').value), client?.name || 'Compra');
         showToast('Préstamo creado con calendario de cuotas', 'success');
         setTimeout(offerWelcome, 0, client, { concept: document.getElementById('ln-concept').value, principal: document.getElementById('ln-principal').value, totalToPay, schedule });
         closeModal();
@@ -1679,13 +1682,14 @@
           if (loan && amt > loan.totalToPay - loan.paid) { showToast('El monto supera la deuda', 'error'); return; }
           const deposits = Number(sav.deposits) + (isDep ? amt : 0);
           const withdrawals = Number(sav.withdrawals) + (isDep ? 0 : amt);
-          await updateRecord('savings', sav.id, { deposits, withdrawals, balance: deposits - withdrawals });
+          await updateRecord('savings', sav.id, { deposits, withdrawals, balance: deposits - withdrawals, ...(isDep ? { lastDeposit: getTodayISO() } : {}) });
           if (loan) {
             const paid = Number(loan.paid) + amt;
             const schedule = getLoanSchedule({ ...loan, paid });
             await updateRecord('loans', loan.id, { paid, schedule, paidInstallments: schedule.filter(s => s.paid).length, status: paid >= loan.totalToPay ? 'PAGADO' : 'ACTIVO' });
           }
           if (how === 'bank') await moveBank(isDep ? amt : -amt);
+          if (isDep) setTimeout(offerReceipt, 0, { ...sav, balance: Number(sav.balance) }, amt);
           showToast('Movimiento registrado', 'success');
           closeModal();
         });
@@ -2032,6 +2036,145 @@
         wrap.classList.toggle('flex', card);
       });
     });
+
+    
+// == EXTRA: intereses de tarjeta, ahorros y gastos ==
+    const inp = 'w-full px-3 py-2 rounded-lg border border-slate-300 text-sm';
+    const btn = 'w-full py-2 rounded-lg bg-brand-forest text-white font-bold text-xs';
+    const $ = (id) => document.getElementById(id);
+    const addCardInterest = async (id, amount, label) => {
+      const o = state.obligations.find(x => x.id === id);
+      if (!o || !amount) return;
+      await updateRecord('obligations', id, {
+        interest: Math.max(0, Number(o.interest || 0) + amount),
+        interestLog: [...(o.interestLog || []), { date: getTodayISO(), label, amount }]
+      });
+    };
+    const openInterest = (id) => {
+      const o = state.obligations.find(x => x.id === id);
+      const log = o.interestLog || [];
+      openModal(`Intereses • ${o.name}`, `
+        <p class="text-sm mb-2">Acumulado: <b>${formatCOP(o.interest)}</b></p>
+        ${log.map((r, i) => `<div class="flex items-center gap-2 text-xs border-t py-1"><span class="flex-1">${r.date} · ${r.label}</span><input type="number" id="int-${i}" value="${r.amount}" class="w-24 border rounded p-1"><button data-int-save="${i}" class="font-bold text-emerald-700">Guardar</button></div>`).join('') || '<p class="text-xs">Sin historial todavía.</p>'}
+        <div class="border-t pt-3 mt-2 space-y-2"><input id="int-label" placeholder="Concepto" class="${inp}"><input id="int-new" type="number" placeholder="Valor del interés" class="${inp}"><button id="int-add" class="${btn}">Agregar interés</button></div>`);
+      document.querySelectorAll('[data-int-save]').forEach(b => b.onclick = async () => {
+        const i = Number(b.dataset.intSave), value = Number($('int-' + i).value);
+        const next = log.map((r, n) => n === i ? { ...r, amount: value } : r);
+        await updateRecord('obligations', id, { interestLog: next, interest: Math.max(0, Number(o.interest || 0) + value - log[i].amount) });
+        showToast('Interés modificado'); closeModal();
+      });
+      $('int-add').onclick = async () => {
+        await addCardInterest(id, Number($('int-new').value), $('int-label').value || 'Manual');
+        closeModal();
+      };
+    };
+    const savText = {
+      falta: 'Hola {nombre}, este mes aún no has ahorrado para "{meta}". Tu cuota es de {cuota}. ¡Tú puedes!',
+      pronto: 'Hola {nombre}, se acerca la cuota de tu ahorro "{meta}": {cuota} el día {dia}.'
+    };
+    const savLink = (s, key) => {
+      const c = state.clients.find(x => x.id === s.clientId);
+      const data = { nombre: s.clientName, meta: s.goalName, cuota: formatCOP(s.monthlyQuota), dia: s.dueDay || 'acordado' };
+      const phone = String(c?.phone || '').replace(/\D/g, '');
+      return `https://wa.me/${phone.length === 10 ? '57' + phone : phone}?text=${encodeURIComponent(savText[key].replace(/\{(\w+)\}/g, (m, k) => data[k] ?? m))}`;
+    };
+    const openSavingAlerts = async () => {
+      if (!useLocal) Object.assign(savText, (await getDoc(publicDoc('settings', 'savingsMsgs'))).data() || {});
+      const today = new Date().getDate();
+      const list = state.savings.filter(s => String(s.lastDeposit || '').slice(0, 7) !== getTodayISO().slice(0, 7));
+      openModal('Alertas de ahorro', `
+        ${list.map(s => {
+          const soon = s.dueDay && s.dueDay >= today && s.dueDay - today <= 3;
+          return `<div class="border-b py-2 text-xs space-y-1"><b>${s.clientName}</b> · ${s.goalName} ${soon ? '(cuota próxima)' : '(sin ahorro este mes)'}
+            <div class="flex gap-2 items-center"><a target="_blank" rel="noopener" href="${savLink(s, soon ? 'pronto' : 'falta')}" class="px-2 py-1 rounded bg-green-600 text-white font-bold">WhatsApp</a>
+            Día de pago <input type="number" min="1" max="31" value="${s.dueDay || ''}" data-due="${s.id}" class="w-14 border rounded p-1">
+            <button data-done="${s.id}" class="underline">Ya ahorró</button></div></div>`;
+        }).join('') || '<p class="text-xs">Todos ahorraron este mes.</p>'}
+        <textarea id="sm-falta" rows="3" class="${inp} mt-3">${savText.falta}</textarea>
+        <textarea id="sm-pronto" rows="3" class="${inp}">${savText.pronto}</textarea>
+        <button id="sm-save" class="${btn}">Guardar textos</button>`);
+      document.querySelectorAll('[data-due]').forEach(i => i.onchange = () => updateRecord('savings', i.dataset.due, { dueDay: Number(i.value) }));
+      document.querySelectorAll('[data-done]').forEach(b => b.onclick = async () => { await updateRecord('savings', b.dataset.done, { lastDeposit: getTodayISO() }); b.textContent = 'Marcado'; });
+      $('sm-save').onclick = async () => {
+        savText.falta = $('sm-falta').value; savText.pronto = $('sm-pronto').value;
+        if (!useLocal) await setDoc(publicDoc('settings', 'savingsMsgs'), { ...savText });
+        showToast('Textos guardados'); closeModal();
+      };
+    };
+    let expenses = null;
+    const showExpenses = () => {
+      const month = getTodayISO().slice(0, 7);
+      const sum = (a) => formatCOP(a.reduce((t, x) => t + x.amount, 0));
+      openModal('Gastos de Gozán', `
+        <p class="text-sm mb-2">Este mes: <b>${sum(expenses.filter(x => x.date.startsWith(month)))}</b> · Total: <b>${sum(expenses)}</b></p>
+        <form id="form-exp" class="space-y-2">
+          <select id="ex-type" class="${inp}"><option>Administrativo</option><option>Impuestos</option><option>Otro</option></select>
+          <input id="ex-label" placeholder="Concepto" required class="${inp}">
+          <input id="ex-amount" type="number" min="1" placeholder="Valor" required class="${inp}">
+          <input id="ex-date" type="date" value="${getTodayISO()}" required class="${inp}">
+          <label class="flex gap-2 text-xs"><input type="checkbox" id="ex-bank" checked> Se pagó desde Davivienda</label>
+          <button class="${btn}">Registrar gasto</button>
+        </form>
+        ${[...expenses].sort((a, b) => b.date.localeCompare(a.date)).map(x => `<div class="flex gap-2 text-xs border-t py-1.5"><span class="flex-1">${x.date} · ${x.type}: ${x.label}</span><b>${formatCOP(x.amount)}</b><button data-exp-del="${x.id}" class="text-rose-600">Borrar</button></div>`).join('')}`);
+      $('form-exp').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const row = { type: $('ex-type').value, label: $('ex-label').value, amount: Number($('ex-amount').value), date: $('ex-date').value, fromBank: $('ex-bank').checked };
+        closeModal();
+        await addDoc(publicCol('expenses'), row);
+        if (row.fromBank) await moveBank(-row.amount);
+        showToast('Gasto registrado');
+      };
+      document.querySelectorAll('[data-exp-del]').forEach(b => b.onclick = async () => {
+        const x = expenses.find(e => e.id === b.dataset.expDel);
+        if (b.textContent !== '¿Seguro?') { b.textContent = '¿Seguro?'; return; }
+        closeModal();
+        await deleteRecord('expenses', x.id);
+        if (x.fromBank) await moveBank(x.amount);
+      });
+    };
+    const openExpenses = () => {
+      if (useLocal) return showToast('Gastos requiere conexión a la nube', 'warning');
+      if (expenses) return showExpenses();
+      let first = true;
+      onSnapshot(publicCol('expenses'), (snap) => {
+        expenses = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        if (first) { first = false; showExpenses(); }
+      }, () => showToast('Revisa las reglas de Firestore', 'error'));
+    };
+    [['Gastos', openExpenses], ['Alertas ahorro', openSavingAlerts]].forEach(([label, fn]) => {
+      const b = document.createElement('button');
+      b.className = 'px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-200';
+      b.textContent = label;
+      b.onclick = fn;
+      $('btn-logout-admin').before(b);
+    });
+    document.body.addEventListener('click', (e) => {
+      const hist = e.target.closest('[data-int-hist]');
+      if (hist) return openInterest(hist.dataset.intHist);
+      const del = e.target.closest('[data-saving-delete]');
+      if (!del) return;
+      const s = state.savings.find(x => x.id === del.dataset.savingDelete);
+      openModal('Eliminar ahorro', `
+        <p class="text-sm mb-3">¿Eliminar "${s.goalName}" de <b>${s.clientName}</b>? Saldo: <b>${formatCOP(s.balance)}</b></p>
+        ${s.balance > 0 ? '<label class="flex gap-2 text-xs mb-3"><input type="checkbox" id="sd-bank"> Le devolví ese saldo desde Davivienda</label>' : ''}
+        <button id="sd-ok" class="w-full py-2 rounded-lg bg-rose-600 text-white font-bold text-sm">Sí, eliminar</button>`);
+      $('sd-ok').onclick = async () => {
+        const back = $('sd-bank')?.checked;
+        closeModal();
+        await deleteRecord('savings', s.id);
+        if (back) await moveBank(-Number(s.balance));
+        showToast('Ahorro eliminado', 'info');
+      };
+    });
+
+    
+// == EXTRA: aviso de ahorro recibido ==
+    const offerReceipt = (sav, amount) => {
+      const c = state.clients.find(x => x.id === sav.clientId);
+      const phone = String(c?.phone || '').replace(/\D/g, '');
+      const text = `Hola ${sav.clientName}, recibimos tu nuevo ahorro de ${formatCOP(amount)} para "${sav.goalName}". Ahora llevas ${formatCOP(Number(sav.balance) + amount)}. ¡Muy bien, gracias! - Gozán Inversiones`;
+      openModal('Avisar al cliente', `<a target="_blank" rel="noopener" href="https://wa.me/${phone.length === 10 ? '57' + phone : phone}?text=${encodeURIComponent(text)}" class="block p-3 rounded-lg bg-green-600 text-white text-sm font-bold text-center">Enviar confirmación por WhatsApp</a>`);
+    };
 
     
 window.addEventListener('load', initFirebase);
