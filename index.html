@@ -1374,7 +1374,23 @@
     ['filter-loan-search', 'filter-loan-status', 'filter-loan-freq'].forEach(id => document.getElementById(id).addEventListener('input', renderLoansTable));
 
     // ==================== CRUD HELPERS (FIREBASE + LOCAL) ====================
-    const saveSetting = async (patch) => {
+    // == EXTRA: registro de movimientos ==
+    const logMove = async (action, col, id, patch) => {
+      if (useLocal) return;
+      try {
+        let data = patch || {};
+        if (col !== 'settings' && id) {
+          const snap = await getDoc(publicDoc(col, id));
+          data = { ...(snap.data() || {}), ...data };
+        }
+        const { pin, ...safe } = data;
+        await addDoc(publicCol('history'), { date: new Date().toISOString(), action, col, refId: id || '', data: JSON.parse(JSON.stringify(safe)), changed: Object.keys(patch || {}) });
+      } catch (e) { console.error('Historial:', e); }
+    };
+
+    
+const saveSetting = async (patch) => {
+      logMove('Cambio', 'settings', '', patch);
       if (useLocal) {
         Object.assign(state, patch);
         saveLocal(); renderAll();
@@ -1383,6 +1399,7 @@
       }
     };
     const addRecord = async (colName, data) => {
+      logMove('Creado', colName, '', data);
       if (useLocal) {
         state[colName].push({ id: uid(colName), ...data });
         saveLocal(); renderAll();
@@ -1391,6 +1408,7 @@
       }
     };
     const updateRecord = async (colName, id, patch) => {
+      await logMove('Editado', colName, id, patch);
       if (useLocal) {
         const idx = state[colName].findIndex(x => x.id === id);
         if (idx >= 0) state[colName][idx] = { ...state[colName][idx], ...patch };
@@ -1400,6 +1418,7 @@
       }
     };
     const deleteRecord = async (colName, id) => {
+      await logMove('Eliminado', colName, id);
       if (useLocal) {
         state[colName] = state[colName].filter(x => x.id !== id);
         saveLocal(); renderAll();
@@ -2175,6 +2194,38 @@
       const text = `Hola ${sav.clientName}, recibimos tu nuevo ahorro de ${formatCOP(amount)} para "${sav.goalName}". Ahora llevas ${formatCOP(Number(sav.balance) + amount)}. ¡Muy bien, gracias! - Gozán Inversiones`;
       openModal('Avisar al cliente', `<a target="_blank" rel="noopener" href="https://wa.me/${phone.length === 10 ? '57' + phone : phone}?text=${encodeURIComponent(text)}" class="block p-3 rounded-lg bg-green-600 text-white text-sm font-bold text-center">Enviar confirmación por WhatsApp</a>`);
     };
+
+    
+// == EXTRA: ver historial ==
+    const openHistory = () => {
+      openModal('Historial de movimientos', '<div id="hist">Cargando...</div>');
+      const names = { loans: 'Préstamo', savings: 'Ahorro', clients: 'Cliente', obligations: 'Tarjeta/Crédito', expenses: 'Gasto', settings: 'Saldo' };
+      const money = { principal: 'Prestado', totalToPay: 'Total', paid: 'Pagado', balance: 'Saldo ahorro', used: 'Usado', interest: 'Interés', amount: 'Valor', daviviendaBalance: 'Davivienda' };
+      const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+      const stop = onSnapshot(publicCol('history'), (snap) => {
+        stop();
+        const rows = snap.docs.map(d => d.data()).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 200);
+        document.getElementById('hist').innerHTML = rows.map((r, i) => `
+          <div class="border-b py-2 text-xs">
+            <b class="${r.action === 'Eliminado' ? 'text-rose-600' : ''}">${r.action} · ${names[r.col] || r.col}</b> <span class="text-slate-400">${new Date(r.date).toLocaleString('es-CO')}</span>
+            <p>${esc([r.data.clientName || r.data.name, r.data.concept || r.data.goalName || r.data.label].filter(Boolean).join(' · '))}</p>
+            <p>${Object.keys(money).filter(k => k in r.data).map(k => `${money[k]}: ${formatCOP(r.data[k])}`).join(' | ')}</p>
+            ${r.action === 'Eliminado' ? `<button data-restore="${i}" class="mt-1 underline font-bold text-emerald-700">Restaurar</button>` : ''}
+          </div>`).join('') || '<p class="text-xs">Aún no hay movimientos.</p>';
+        document.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
+          const r = rows[Number(b.dataset.restore)];
+          b.disabled = true;
+          await setDoc(publicDoc(r.col, r.refId), r.data);
+          b.textContent = 'Restaurado. Revisa el saldo de Davivienda';
+          if (r.col === 'clients') showToast('Asigna un PIN nuevo a ese cliente', 'warning');
+        });
+      }, () => { document.getElementById('hist').textContent = 'No se pudo leer: revisa las reglas de Firestore.'; });
+    };
+    const histBtn = document.createElement('button');
+    histBtn.className = 'px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-200';
+    histBtn.textContent = 'Historial';
+    histBtn.onclick = openHistory;
+    document.getElementById('btn-logout-admin').before(histBtn);
 
     
 window.addEventListener('load', initFirebase);
