@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cuentas Gozán</title></head>
+<body style="font-family:sans-serif;max-width:520px;margin:40px auto;padding:0 16px">
+<h2>Nequi, Efectivo y más cuentas</h2>
+<p>Elige tu <b>index.html</b> más reciente.</p>
+<input type="file" id="f" accept=".html,.htm">
+<p id="msg"></p>
+
+<script type="text/plain" id="code">
+// == EXTRA: varias cuentas ==
+    let accounts = [{ id: 'nequi', name: 'Nequi', balance: 0 }, { id: 'efectivo', name: 'Efectivo', balance: 0 }];
+    let chosenAccount = 'main';
+    let accountsStarted = false;
+    const extraTotal = () => accounts.reduce((a, x) => a + Number(x.balance || 0), 0);
+    const escA = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+    const renderAccounts = () => {
+      const grid = document.getElementById('dash-davivienda-balance').closest('.grid');
+      let box = document.getElementById('acc-cards');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'acc-cards';
+        box.className = 'grid grid-cols-2 md:grid-cols-3 gap-4 mt-4';
+        grid.after(box);
+      }
+      box.innerHTML = accounts.map(a => `<div class="p-4 rounded-xl bg-slate-50 border border-slate-200"><span class="text-xs font-bold text-slate-600 uppercase">${escA(a.name)}</span><div class="text-2xl font-extrabold">${formatCOP(a.balance)}</div></div>`).join('')
+        + `<button id="acc-config" class="p-4 rounded-xl border border-dashed border-slate-300 text-xs font-bold text-slate-600">Configurar cuentas<br>Disponible total: ${formatCOP(state.daviviendaBalance + extraTotal())}</button>`;
+      document.getElementById('acc-config').onclick = openAccounts;
+    };
+    const saveAccounts = async (list) => {
+      accounts = list;
+      if (useLocal) localStorage.setItem('gozan_accounts', JSON.stringify(list));
+      else await setDoc(publicDoc('settings', 'accounts'), { list });
+      renderAll();
+    };
+    const startAccounts = () => {
+      if (accountsStarted) return;
+      accountsStarted = true;
+      if (useLocal) {
+        accounts = JSON.parse(localStorage.getItem('gozan_accounts') || 'null') || accounts;
+        return renderAll();
+      }
+      onSnapshot(publicDoc('settings', 'accounts'), (snap) => {
+        if (snap.exists()) accounts = snap.data().list || [];
+        renderAll();
+      });
+    };
+    const openAccounts = () => {
+      const inp = 'px-2 py-2 rounded-lg border border-slate-300 text-sm min-w-0';
+      openModal('Configurar cuentas', `
+        <p class="text-xs mb-2">Davivienda es la principal (se ajusta con "Cuadrar").</p>
+        ${accounts.map((a, i) => `<div class="flex gap-1 mb-2"><input id="an-${i}" value="${escA(a.name)}" class="${inp} flex-1"><input id="ab-${i}" type="number" value="${a.balance}" class="${inp} w-28"><button data-acc-del="${i}" class="text-rose-600 text-xs">Borrar</button></div>`).join('')}
+        <button id="acc-save" class="w-full py-2 rounded-lg bg-brand-forest text-white font-bold text-xs">Guardar cambios</button>
+        <div class="flex gap-1 mt-3"><input id="acc-new" placeholder="Nueva cuenta" class="${inp} flex-1"><button id="acc-add" class="text-xs font-bold">Agregar</button></div>`);
+      const read = () => accounts.map((a, i) => ({ ...a, name: document.getElementById('an-' + i).value.trim() || a.name, balance: Number(document.getElementById('ab-' + i).value) }));
+      document.getElementById('acc-save').onclick = async () => { await saveAccounts(read()); closeModal(); showToast('Cuentas guardadas'); };
+      document.getElementById('acc-add').onclick = async () => {
+        const name = document.getElementById('acc-new').value.trim();
+        if (!name) return;
+        await saveAccounts([...read(), { id: uid('acc'), name, balance: 0 }]);
+        openAccounts();
+      };
+      document.querySelectorAll('[data-acc-del]').forEach(b => b.onclick = async () => {
+        const a = accounts[Number(b.dataset.accDel)];
+        if (Number(a.balance) !== 0) return showToast('Deja el saldo en 0 y guarda antes de borrar', 'warning');
+        await saveAccounts(accounts.filter(x => x.id !== a.id));
+        openAccounts();
+      });
+    };
+    new MutationObserver(() => {
+      const body = document.getElementById('modal-body');
+      const money = body.querySelector('#ln-deduct-bank, #pay-add-bank, #del-revert, #sav-how, #ob-how, #ex-bank, #sd-bank');
+      if (!money || document.getElementById('mv-account')) return;
+      body.insertAdjacentHTML('afterbegin', `<label class="block text-xs font-bold mb-3">Cuenta del movimiento<select id="mv-account" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"><option value="main">Davivienda</option>${accounts.map(a => `<option value="${a.id}">${escA(a.name)}</option>`).join('')}</select></label>`);
+    }).observe(document.getElementById('modal-body'), { childList: true });
+    const pickAccount = () => { chosenAccount = document.getElementById('mv-account')?.value || 'main'; };
+    document.getElementById('modal-body').addEventListener('submit', pickAccount, true);
+    document.getElementById('modal-body').addEventListener('click', pickAccount, true);
+    document.getElementById('form-login').addEventListener('submit', startAccounts);
+
+    
+</script>
+
+<script>
+document.getElementById('f').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  let html = (await file.text()).replace(/\r\n/g, '\n');
+  const msg = document.getElementById('msg');
+  if (html.includes('const renderAccounts')) { msg.textContent = 'Ese archivo ya tiene las cuentas.'; return; }
+  const code = document.getElementById('code').textContent.replace(/^\n/, '');
+  const load = "window.addEventListener('load', initFirebase);";
+  const edits = [
+    [load, code + load],
+    ['const moveBank = (delta) => saveSetting({ daviviendaBalance: state.daviviendaBalance + delta });',
+     "const moveBank = (delta) => chosenAccount === 'main' || !accounts.some(a => a.id === chosenAccount)\n      ? saveSetting({ daviviendaBalance: state.daviviendaBalance + delta })\n      : saveAccounts(accounts.map(a => a.id === chosenAccount ? { ...a, balance: Number(a.balance) + delta } : a));"],
+    ['const ownCapital = state.daviviendaBalance - totalSavings;', 'renderAccounts();\n      const ownCapital = state.daviviendaBalance + extraTotal() - totalSavings;']
+  ];
+  for (const [find, put] of edits) {
+    if (!html.includes(find)) { msg.textContent = 'No coincidió: ' + find; return; }
+    html = html.replace(find, () => put);
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+  a.download = 'index.html';
+  a.click();
+  msg.textContent = 'Listo: se descargó index.html';
+});
+</script>
+</body></html>
